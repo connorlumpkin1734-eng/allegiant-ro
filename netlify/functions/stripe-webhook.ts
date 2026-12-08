@@ -1,5 +1,6 @@
 import { notifyError } from "../../lib/platform-alert";
 import { alertsFrom, fromAddress } from "../../lib/email-from";
+import { trySendPaidReceipt } from "../../lib/paid-receipt";
 // Receives Stripe webhook events. Three kinds matter here:
 //  - `account.updated` (platform-level, sent for every connected account): keeps each shop's
 //    stripe_onboarding_complete/charges_enabled/payouts_enabled flags in sync without the owner
@@ -235,6 +236,7 @@ async function handler(request: Request): Promise<Response> {
       method: "PATCH", headers: serviceHeaders,
       body: JSON.stringify({ paid: true, paid_at: new Date().toISOString() }),
     });
+    await trySendPaidReceipt(payment.repair_order_id);
     return json({ received: true });
   }
 

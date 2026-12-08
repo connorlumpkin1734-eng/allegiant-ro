@@ -1,4 +1,5 @@
 import { notifyError } from "../../lib/platform-alert";
+import { trySendPaidReceipt } from "../../lib/paid-receipt";
 // Staff-only. This is the ONLY place a Zelle payment is actually marked paid — a human has to
 // click this after checking their own bank app, whether or not the customer clicked "I've sent
 // payment" first. Mirrors what the Stripe webhook does automatically: flips payments.status to
@@ -74,6 +75,9 @@ async function handler(request: Request): Promise<Response> {
     body: JSON.stringify({ paid: true, paid_at: new Date().toISOString() }),
   });
   if (!updateRo.ok) return json({ error: `Payment confirmed, but could not mark the invoice paid: ${await updateRo.text()}` }, 500);
+
+  // The customer's Zelle receipt goes out only now, once a person has confirmed the money arrived.
+  await trySendPaidReceipt(payment.repair_order_id);
 
   return json({ message: "Payment confirmed — invoice marked paid." });
 }
