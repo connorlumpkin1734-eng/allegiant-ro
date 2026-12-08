@@ -1,3 +1,4 @@
+import { trySendPaidReceipt } from "./paid-receipt";
 // Square as a card processor for a shop. Each shop links its OWN Square account through OAuth;
 // payments land in that account and Square charges the shop its own fees. ROrunner only creates
 // payment links for invoices and reads whether they were paid. Tokens live in the server-only
@@ -153,6 +154,7 @@ export async function recordSquarePayment(ctx: ServiceContext, payment: SquarePa
     await fetch(`${ctx.supabaseUrl}/rest/v1/repair_orders?id=eq.${row.repair_order_id}&paid=is.false`, {
       method: "PATCH", headers: ctx.serviceHeaders, body: JSON.stringify({ paid: true, paid_at: new Date().toISOString() }),
     });
+    await trySendPaidReceipt(row.repair_order_id);
   }
   return "paid";
 }
