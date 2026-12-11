@@ -6940,8 +6940,8 @@ function SendPanel({
   const [error, setError] = useState("");
   const changed = to.trim().toLowerCase() !== customerEmail.trim().toLowerCase();
   const label = kind === "estimate" ? "estimate" : "invoice";
-  // "Text it" (estimates): we make the approval link, the shop texts it from its own phone. No per-text cost.
-  const canText = kind === "estimate";
+  // "Text it": we make the approval/pay link, the shop texts it from its own phone. No per-text cost.
+  const canText = true;
   const [way, setWay] = useState<"email" | "text">(canText && !customerEmail.trim() && customerPhone.trim() ? "text" : "email");
   const [phone, setPhone] = useState(customerPhone);
   const [textMessage, setTextMessage] = useState("");
@@ -6957,20 +6957,22 @@ function SendPanel({
       const { data } = await supabase.auth.getSession();
       const accessToken = data.session?.access_token;
       if (!accessToken) throw new Error("Your session expired. Sign in again before sending.");
-      const response = await fetch("/.netlify/functions/send-estimate", {
+      const response = await fetch(`/.netlify/functions/send-${kind}`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${accessToken}` },
-        body: JSON.stringify({ repairOrderId, byText: true, includeInspection: hasInspection && includeInspection }),
+        body: JSON.stringify({ repairOrderId, byText: true, includeInspection: kind === "estimate" && hasInspection && includeInspection }),
       });
-      const body = await response.json().catch(() => ({})) as { error?: string; approvalUrl?: string; total?: number; vehicle?: string; businessName?: string; customerFirstName?: string };
-      if (!response.ok || !body.approvalUrl) throw new Error(body.error || "The estimate link could not be made.");
-      const message = estimateTextMessage({
+      const body = await response.json().catch(() => ({})) as { error?: string; approvalUrl?: string; payUrl?: string | null; paid?: boolean; total?: number; vehicle?: string; businessName?: string; customerFirstName?: string };
+      if (!response.ok || (kind === "estimate" && !body.approvalUrl)) throw new Error(body.error || `The ${label} text could not be made.`);
+      const textParts = {
         firstName: body.customerFirstName || customerName.trim().split(/\s+/)[0] || "",
         shop: body.businessName || "",
         vehicle: body.vehicle || "",
         total: Number(body.total) || 0,
-        url: body.approvalUrl,
-      });
+      };
+      const message = kind === "estimate"
+        ? estimateTextMessage({ ...textParts, url: body.approvalUrl || "" })
+        : invoiceTextMessage({ ...textParts, url: body.payUrl || null, paid: Boolean(body.paid) });
       setTextMessage(message);
       setLinkMade(true);
       // On a phone, go straight to the texting app. On a computer the buttons below do it.
@@ -6978,7 +6980,7 @@ function SendPanel({
         window.location.href = `sms:${smsNumber(phone)}?&body=${encodeURIComponent(message)}`;
       }
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "The estimate link could not be made.");
+      setError(caught instanceof Error ? caught.message : `The ${label} text could not be made.`);
     } finally {
       setBusy(false);
     }
@@ -7069,7 +7071,7 @@ function SendPanel({
                   </label>
                 )}
                 <p className="muted send-panel-note">
-                  We make the approval link and write the text. It sends from your own phone or computer, so the customer sees your number and it costs nothing extra.
+                  We make the {kind === "estimate" ? "approval" : "pay"} link and write the text. It sends from your own phone or computer, so the customer sees your number and it costs nothing extra.
                   {savedVersionNote ? " Uses the last saved version." : ""}
                 </p>
               </>
@@ -7086,7 +7088,9 @@ function SendPanel({
                   <button type="button" className={`button ${smsNumber(phone) ? "secondary" : "primary"}`} onClick={() => void copyText()}>{copied ? "Copied" : "Copy the message"}</button>
                 </div>
                 <p className="muted send-panel-note">
-                  The estimate is marked sent and you&apos;ll get an alert when they answer. Nothing goes out until you hit send in your texting app. No texting app on this computer? Copy it and paste it wherever you text from.
+                  {kind === "estimate"
+                    ? "The estimate is marked sent and you'll get an alert when they answer."
+                    : "You'll see when they open the pay link, and the invoice is marked paid when they pay online."} Nothing goes out until you hit send in your texting app. No texting app on this computer? Copy it and paste it wherever you text from.
                 </p>
               </>
             )}
@@ -7147,6 +7151,14 @@ function smsNumber(raw: string): string {
   if (digits.length === 10) return `+1${digits}`;
   if (digits.length === 11 && digits.startsWith("1")) return `+${digits}`;
   return digits.length >= 7 ? digits : "";
+}
+function invoiceTextMessage({ firstName, shop, vehicle, total, url, paid }: { firstName: string; shop: string; vehicle: string; total: number; url: string | null; paid: boolean }): string {
+  const hello = firstName ? `Hi ${firstName}, ` : "Hi, ";
+  const from = shop ? `this is ${shop}. ` : "";
+  const forVehicle = vehicle ? ` for the ${vehicle}` : "";
+  if (paid) return `${hello}${from}Thanks for your business! Your invoice${forVehicle} is paid in full${total > 0 ? ` (${money(total)})` : ""}.`;
+  const what = `Your ${vehicle || "vehicle"} is all set and your invoice is ready${total > 0 ? ` (${money(total)} due)` : ""}.`;
+  return url ? `${hello}${from}${what} You can pay online here: ${url}` : `${hello}${from}${what} Give us a call to arrange payment.`;
 }
 function estimateTextMessage({ firstName, shop, vehicle, total, url }: { firstName: string; shop: string; vehicle: string; total: number; url: string }): string {
   const hello = firstName ? `Hi ${firstName}, ` : "Hi, ";

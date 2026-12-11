@@ -66,7 +66,9 @@ async function handler(request: Request): Promise<Response> {
   });
   if (!userResponse.ok) return json({ error: "Sign in again before emailing the invoice." }, 401);
   const caller = await userResponse.json() as { id: string };
-  const body = await request.json().catch(() => ({})) as { repairOrderId?: string; toEmail?: string };
+  const body = await request.json().catch(() => ({})) as { repairOrderId?: string; toEmail?: string; byText?: boolean };
+  // "Text it" makes the same pay link but sends no email: the shop texts it from its own phone.
+  const byText = body.byText === true;
   if (!body.repairOrderId) return json({ error: "Missing repair order." }, 400);
 
   const serviceHeaders = { apikey: serviceKey, Authorization: `Bearer ${serviceKey}`, "Content-Type": "application/json" };
@@ -100,9 +102,12 @@ async function handler(request: Request): Promise<Response> {
   const ro = roRows[0];
   if (!ro) return json({ error: "Repair order not found." }, 404);
   // The Send panel can send to a different address than the one on file.
-  const recipient = pickRecipient(body.toEmail, ro.customers?.email);
-  if ("error" in recipient) return json({ error: recipient.error }, 400);
-  const customerEmail = recipient.email;
+  let customerEmail = (ro.customers?.email ?? "").trim();
+  if (!byText) {
+    const recipient = pickRecipient(body.toEmail, ro.customers?.email);
+    if ("error" in recipient) return json({ error: recipient.error }, 400);
+    customerEmail = recipient.email;
+  }
 
   const authorizationResponse = await fetch(
     `${supabaseUrl}/rest/v1/estimate_authorizations?select=status,line_decisions&repair_order_id=eq.${encodeURIComponent(ro.id)}&order=sent_at.desc&limit=1`,
@@ -151,6 +156,25 @@ async function handler(request: Request): Promise<Response> {
     }
   }
   const payMethodsLabel = [canPayByCard && cardMethodsLabel(cardProcessor), canPayByZelle && "Zelle"].filter(Boolean).join(" or ");
+
+  if (byText) {
+    // Texted pay links get the same "opened / not opened yet" tracking as emailed ones.
+    if (payLinkUrl) {
+      await fetch(`${supabaseUrl}/rest/v1/rpc/record_document_sent`, {
+        method: "POST", headers: serviceHeaders, body: JSON.stringify({ p_repair_order_id: ro.id, p_owner_id: ownerId, p_kind: "invoice" }),
+      }).catch(() => undefined);
+    }
+    const customerName = (ro.customers?.name || "").trim();
+    return json({
+      message: "Invoice text ready.",
+      payUrl: payLinkUrl,
+      paid: Boolean(ro.paid),
+      total,
+      vehicle: [ro.vehicles?.year, ro.vehicles?.make, ro.vehicles?.model].filter(Boolean).join(" "),
+      businessName: businessName,
+      customerFirstName: customerName.split(/\s+/)[0] || "",
+    });
+  }
 
   const { subject, html, text } = renderInvoiceEmail({ ro, settings, supabaseUrl, figures, payLinkUrl, payMethodsLabel, videosUrl });
 
