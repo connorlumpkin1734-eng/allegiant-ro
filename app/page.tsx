@@ -1103,8 +1103,23 @@ function repairOrderTotal(ro: RepairOrder): number {
   return calculateLineItemTotals(items, Number(ro.tax_rate)).total;
 }
 
+/**
+ * Jobs the shop approved after the customer's online answer: the job itself was set to Approved
+ * (e.g. the customer declined, then called back and said yes) or authorization was recorded
+ * separately on the invoice. These count as approved everywhere, not as declined.
+ */
+function laterApprovedJobs(items: Array<Pick<LineItem, "service_group_id" | "job_status">> | null | undefined, overrides?: Record<string, unknown> | null): Set<string> {
+  const ids = new Set<string>();
+  for (const item of items ?? []) {
+    if (item.service_group_id && item.job_status === "authorized") ids.add(item.service_group_id);
+  }
+  for (const id of Object.keys(overrides ?? {})) if (overrides?.[id]) ids.add(id);
+  return ids;
+}
+
 function authorizationDecisionSummary(
-  authorization: EstimateAuthorization | null | undefined
+  authorization: EstimateAuthorization | null | undefined,
+  laterApproved: Set<string> = new Set()
 ): AuthorizationDecisionSummary {
   const decisions = authorization?.line_decisions ?? {};
   const jobTitles = new Map<string, string>();
@@ -1117,10 +1132,10 @@ function authorizationDecisionSummary(
 
   return {
     approved: [...jobTitles]
-      .filter(([id]) => decisions[id] === "approved")
-      .map(([, title]) => title),
+      .filter(([id]) => decisions[id] === "approved" || (decisions[id] === "declined" && laterApproved.has(id)))
+      .map(([id, title]) => (decisions[id] === "declined" ? `${title} (approved later)` : title)),
     declined: [...jobTitles]
-      .filter(([id]) => decisions[id] === "declined")
+      .filter(([id]) => decisions[id] === "declined" && !laterApproved.has(id))
       .map(([, title]) => title),
   };
 }
@@ -3654,7 +3669,7 @@ function Dashboard({
     const pending = pendingRecommendationCount(ro.line_items ?? []);
     const progress = jobProgressCount(ro);
     const authorization = ro.latest_estimate_authorization;
-    const decision = authorizationDecisionSummary(authorization);
+    const decision = authorizationDecisionSummary(authorization, laterApprovedJobs(ro.line_items, ro.invoice_overrides));
     const stageText = isTechnician
       ? stage === "ready" ? "Sent to advisor" : stage === "waiting" ? "Waiting on customer OK" : RO_STAGE_LABEL[stage]
       : stage === "ready" ? "Ready for you" : zelleAwaitingConfirm(ro) ? "Zelle sent · confirm" : RO_STAGE_LABEL[stage];
@@ -4180,8 +4195,8 @@ function RepairOrderEditor({
   const currentDecisions = currentAuthorization?.line_decisions ?? {};
   const hasCustomerAuthorizationResponse = hasAuthorizationResponse(currentAuthorization);
   const currentDecisionSummary = useMemo(
-    () => authorizationDecisionSummary(currentAuthorization),
-    [currentAuthorization]
+    () => authorizationDecisionSummary(currentAuthorization, laterApprovedJobs(items, invoiceOverrides)),
+    [currentAuthorization, items, invoiceOverrides]
   );
   const invoiceItems = useMemo(
     () => authorizedLineItems(items, currentAuthorization, invoiceOverrides),
@@ -5244,11 +5259,13 @@ function RepairOrderEditor({
     const first = group.items[0];
     const jobStatus: JobStatus = first.job_status ?? "needs_approval";
     const customerDecision = hasCustomerAuthorizationResponse ? currentDecisions[group.id] : undefined;
+    // Declined online, then approved by the shop (customer called back): show it as approved.
+    const approvedAfterDecline = customerDecision === "declined" && jobStatus === "authorized" && !invoiceOverrides[group.id];
     const jobTotal = group.items.reduce((sum, item) => sum + item.quantity * item.unit_price, 0);
     const jobIsUnsaved = group.items.every((item) => !savedLineIds.has(item.id));
     const canDeleteJob = canRestructureRo || (isTechnician && jobIsUnsaved);
     return (
-      <article className={`service-job-card job-status-${jobStatus} ${customerDecision ? `customer-${customerDecision}` : ""}`} key={group.id}>
+      <article className={`service-job-card job-status-${jobStatus} ${customerDecision ? `customer-${approvedAfterDecline ? "approved" : customerDecision}` : ""}`} key={group.id}>
         <header className="service-job-header">
           <div className="service-job-number">{label}</div>
           <label className="service-job-title">
@@ -5262,7 +5279,9 @@ function RepairOrderEditor({
           </label>
           <div className="service-job-total">
             {invoiceOverrides[group.id] && <span className="authorization-mark approved">Separately authorized</span>}
-            {customerDecision && <span className={`authorization-mark ${customerDecision}`}>{invoiceOverrides[group.id] ? `Originally ${customerDecision}` : customerDecision}</span>}
+            {customerDecision && (approvedAfterDecline
+              ? <span className="authorization-mark approved">Approved later · originally declined</span>
+              : <span className={`authorization-mark ${customerDecision}`}>{invoiceOverrides[group.id] ? `Originally ${customerDecision}` : customerDecision}</span>)}
             {!hideCostAndMargin && <strong>{money(jobTotal)}</strong>}
           </div>
           {(canRestructureRo || canDeleteJob) && (
@@ -10013,7 +10032,8 @@ function DocumentView({
   const authorization = ro.latest_estimate_authorization;
   const decisions = authorization?.line_decisions ?? {};
   const hasCustomerResponse = hasAuthorizationResponse(authorization);
-  const decisionSummary = authorizationDecisionSummary(authorization);
+  const laterApproved = laterApprovedJobs(ro.line_items, ro.invoice_overrides);
+  const decisionSummary = authorizationDecisionSummary(authorization, laterApproved);
   // Pending technician requests show on the shop's repair order only — never on the estimate or invoice.
   // Jobs the customer declined in person stay on the shop's repair order (marked) and get their own
   // "declined" list on the invoice; they never appear as charges on the estimate or invoice.
@@ -10021,7 +10041,7 @@ function DocumentView({
   const pricedItems = isEstimate ? visibleItems : authorizedLineItems(items, authorization, ro.invoice_overrides);
   const { subtotal, tax, total } = calculateLineItemTotals(pricedItems, Number(ro.tax_rate));
   const declinedGroups = isInvoice ? (() => {
-    const fromEstimate = declinedEstimateGroups(authorization).filter((group) => !ro.invoice_overrides?.[group.id]);
+    const fromEstimate = declinedEstimateGroups(authorization).filter((group) => !laterApproved.has(group.id));
     const seen = new Set(fromEstimate.map((group) => group.id));
     const inPerson = new Map<string, DeclinedEstimateGroup>();
     for (const item of items) {
@@ -10478,7 +10498,7 @@ function DocumentView({
             <div className="document-photo-grid">
               {documentPhotos.map((photo) => {
                 const service = items.find((item) => item.service_group_id === photo.service_group_id);
-                const declined = hasCustomerResponse && decisions[photo.service_group_id] === "declined" && !ro.invoice_overrides?.[photo.service_group_id];
+                const declined = hasCustomerResponse && decisions[photo.service_group_id] === "declined" && !laterApproved.has(photo.service_group_id);
                 return <figure className="document-photo" key={photo.id}>
                   <img src={photo.signed_url} alt={photo.caption || service?.service_group_title || "Service photo"} loading="eager" />
                   <figcaption>
